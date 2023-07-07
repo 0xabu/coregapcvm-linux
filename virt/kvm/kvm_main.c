@@ -52,9 +52,15 @@
 #include <linux/lockdep.h>
 #include <linux/kthread.h>
 #include <linux/suspend.h>
+#include <linux/gfp.h>
 
+#include <asm/kvm_rme.h>
 #include <asm/processor.h>
 #include <asm/ioctl.h>
+#include <asm/memory.h>
+#include <asm/sections.h>
+#include <asm/trans_pgd.h>
+#include <asm/mmu_context.h>
 #include <linux/uaccess.h>
 
 #include "coalesced_mmio.h"
@@ -158,6 +164,57 @@ static unsigned long long kvm_createvm_count;
 static unsigned long long kvm_active_vms;
 
 static DEFINE_PER_CPU(cpumask_var_t, cpu_kick_mask);
+
+// ———————————————————————————— Custom Additions ———————————————————————————— //
+
+void __jump_to_rmm(unsigned long long x0,
+		unsigned long long x1,
+		unsigned long long x2,
+		unsigned long long x3,
+		unsigned long long rmm_addr);
+
+typedef void __jump_to_rmm_t(unsigned long long x0,
+		unsigned long long x1,
+		unsigned long long x2,
+		unsigned long long x3,
+		unsigned long long rmm_addr);
+
+/*
+ * Allocate memory for the RMM.
+ * The RMM will have to be loaded from userspace for now, using e.g. /dev/mem.
+ */
+static long unsigned kvm_dev_ioctl_alloc_rmm(unsigned long rmm_addr)
+{
+	kvm_rmm_set_addr(rmm_addr);
+	return 0;
+}
+
+static int kvm_dev_ioctl_dedicate_core(unsigned long cpu_id)
+{
+	smp_set_hotplugged(cpu_id);
+	remove_cpu(cpu_id);
+	// TODO: implement a feedback mechanism to check if the transition worked
+	return 0;
+}
+
+static void kvm_dev_ioctl_benchmark_core(void)
+{
+	rmm_channel_benchmark();
+}
+
+static int kvm_dev_ioctl_wait_strategy(unsigned long strategy)
+{
+	kvm_rmm_set_wait_strategy(strategy);
+	return 0;
+}
+
+static int kvm_dev_ioctl_set_priority(unsigned long prio)
+{
+	kvm_rmm_set_priority(prio);
+	return 0;
+}
+
+// ———————————————————————— End of Custom Additions ————————————————————————— //
 
 __weak void kvm_arch_mmu_notifier_invalidate_range(struct kvm *kvm,
 						   unsigned long start, unsigned long end)
@@ -492,6 +549,14 @@ static void kvm_vcpu_init(struct kvm_vcpu *vcpu, struct kvm *kvm, unsigned id)
 
 static void kvm_vcpu_destroy(struct kvm_vcpu *vcpu)
 {
+	if (vcpu->kvm->channel == NULL) {
+		pr_info("[KVM] Destroying vCPU, sending channel to KVM\n");
+		vcpu->kvm->channel = vcpu->channel;
+	} else if (vcpu->channel != NULL) {
+		pr_info("[KVM] Destroying vCPU\n");
+		kvm_rmm_release_core(vcpu->channel);
+	}
+
 	kvm_arch_vcpu_destroy(vcpu);
 	kvm_dirty_ring_free(&vcpu->dirty_ring);
 
@@ -1323,6 +1388,11 @@ static void kvm_destroy_vm(struct kvm *kvm)
 	}
 	cleanup_srcu_struct(&kvm->irq_srcu);
 	cleanup_srcu_struct(&kvm->srcu);
+	pr_info("[KVM] Destroy VM\n");
+	if (kvm->channel != NULL) {
+		kvm_rmm_release_core(kvm->channel);
+	}
+	kvm_wakeup_thread_unref(kvm);
 	kvm_arch_free_vm(kvm);
 	preempt_notifier_dec();
 	hardware_disable_all();
@@ -3636,9 +3706,30 @@ void kvm_vcpu_kick(struct kvm_vcpu *vcpu)
 	 * vCPU also requires it to leave IN_GUEST_MODE.
 	 */
 	if (kvm_arch_vcpu_should_kick(vcpu)) {
-		cpu = READ_ONCE(vcpu->cpu);
-		if (cpu != me && (unsigned)cpu < nr_cpu_ids && cpu_online(cpu))
-			smp_send_reschedule(cpu);
+		if (vcpu->kvm->arch.is_realm) {
+			unsigned long rmm_aff = vcpu->channel->rmm_affinity;
+			unsigned long aff3 = (rmm_aff >> 32) & 0xff;
+			unsigned long aff2 = (rmm_aff >> 16) & 0xff;
+			unsigned long aff1 = (rmm_aff >>  8) & 0xff;
+			unsigned long aff0 = (rmm_aff >>  0) & 0xff;
+			unsigned long rs = aff0 / 16;
+			unsigned long target = aff0 % 16;
+			unsigned long irq_id = 11;
+
+			uint64_t icc_sgi = (uint64_t)(irq_id << 24)
+					| (aff3 << 48) | (aff2 << 32) | (aff1 << 16)
+					| (rs << 44) | (1 << target);
+
+			asm volatile(
+				"msr icc_sgi1r_el1, %0;"
+				:
+				:"r"(icc_sgi)
+			);
+		} else {
+			cpu = READ_ONCE(vcpu->cpu);
+			if (cpu != me && (unsigned)cpu < nr_cpu_ids && cpu_online(cpu))
+				smp_send_reschedule(cpu);
+		}
 	}
 out:
 	put_cpu();
@@ -3907,6 +3998,7 @@ static int kvm_vm_ioctl_create_vcpu(struct kvm *kvm, u32 id)
 	int r;
 	struct kvm_vcpu *vcpu;
 	struct page *page;
+	struct rmm_channel *channel = NULL;
 
 	if (id >= KVM_MAX_VCPU_IDS)
 		return -EINVAL;
@@ -3921,6 +4013,22 @@ static int kvm_vm_ioctl_create_vcpu(struct kvm *kvm, u32 id)
 	if (r) {
 		mutex_unlock(&kvm->lock);
 		return r;
+	}
+
+	if (kvm->arch.is_realm) {
+		if (kvm->channel != NULL) {
+			// Inherit KVM VM channel if not already taken by another vCPU.
+			channel = kvm->channel;
+			kvm->channel = NULL;
+		} else {
+			// Otherwise allocate a new channel
+			channel = kvm_rmm_get_free_core();
+			if (channel == NULL) {
+				pr_info("[KVM] No dedicated core left for vCPU\n");
+				mutex_unlock(&kvm->lock);
+				return -EINVAL;
+			}
+		}
 	}
 
 	kvm->created_vcpus++;
@@ -3939,6 +4047,7 @@ static int kvm_vm_ioctl_create_vcpu(struct kvm *kvm, u32 id)
 		goto vcpu_free;
 	}
 	vcpu->run = page_address(page);
+	vcpu->channel = channel;
 
 	kvm_vcpu_init(vcpu, kvm, id);
 
@@ -5007,6 +5116,8 @@ static int kvm_dev_ioctl_create_vm(unsigned long type)
 	struct kvm *kvm;
 	struct file *file;
 
+	pr_info("[KVM] Init VM\n");
+
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0)
 		return fd;
@@ -5018,6 +5129,8 @@ static int kvm_dev_ioctl_create_vm(unsigned long type)
 		r = PTR_ERR(kvm);
 		goto put_fd;
 	}
+
+	kvm_wakeup_thread_ref(kvm);
 
 	file = anon_inode_getfile("kvm-vm", &kvm_vm_fops, kvm, O_RDWR);
 	if (IS_ERR(file)) {
@@ -5075,6 +5188,26 @@ static long kvm_dev_ioctl(struct file *filp,
 	case KVM_TRACE_PAUSE:
 	case KVM_TRACE_DISABLE:
 		r = -EOPNOTSUPP;
+		break;
+	case KVM_DEDICATE_CORE:
+		pr_info("[KVM] Dedicate core\n");
+		r = kvm_dev_ioctl_dedicate_core(arg);
+		break;
+	case KVM_ALLOC_RMM:
+		pr_info("[KVM] Allocate RMM\n");
+		r = kvm_dev_ioctl_alloc_rmm(arg);
+		break;
+	case KVM_BENCHMARK_CORE:
+		pr_info("[KVM] Benchmark core\n");
+		kvm_dev_ioctl_benchmark_core();
+		break;
+	case KVM_WAIT_STRAT:
+		pr_info("[KVM] Setting async wait strategy\n");
+		kvm_dev_ioctl_wait_strategy(arg);
+		break;
+	case KVM_SET_PRIO:
+		pr_info("[KVM] Setting vCPU prio\n");
+		kvm_dev_ioctl_set_priority(arg);
 		break;
 	default:
 		return kvm_arch_dev_ioctl(filp, ioctl, arg);

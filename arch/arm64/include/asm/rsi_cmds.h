@@ -68,4 +68,11 @@ static inline unsigned long rsi_set_addr_range_state(phys_addr_t start,
 	return res.a0;
 }
 
+static inline unsigned long rsi_rmm_stats(struct arm_smccc_res *res)
+{
+	arm_smccc_smc(SMC_RSI_STATS, 0, 0, 0, 0, 0, 0, 0, res);
+
+	return res->a0;
+}
+
 #endif

@@ -1,0 +1,15 @@
+name: "Linux kernel with CCA support"
+
+description
+"Linux kernel with ARM CCA patches"
+
+
+third_party {
+  url {
+    type: GIT
+    value: "https://git.gitlab.arm.com/linux-arm/linux-cca.git"
+  }
+
+  license_type: RESTRICTED
+  local_modifications: "Prototype of core-gapped confidential VMs"
+}

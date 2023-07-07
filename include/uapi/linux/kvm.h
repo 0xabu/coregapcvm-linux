@@ -940,6 +940,11 @@ struct kvm_ppc_resize_hpt {
 #define KVM_TRACE_DISABLE         __KVM_DEPRECATED_MAIN_0x08
 #define KVM_GET_EMULATED_CPUID	  _IOWR(KVMIO, 0x09, struct kvm_cpuid2)
 #define KVM_GET_MSR_FEATURE_INDEX_LIST    _IOWR(KVMIO, 0x0a, struct kvm_msr_list)
+#define KVM_DEDICATE_CORE			_IO(KVMIO, 0x0b)
+#define KVM_ALLOC_RMM				_IO(KVMIO, 0x0c)
+#define KVM_BENCHMARK_CORE			_IO(KVMIO, 0x0d)
+#define KVM_WAIT_STRAT				_IO(KVMIO, 0x0e)
+#define KVM_SET_PRIO				_IO(KVMIO, 0x0f)
 
 /*
  * Extension capability list.

@@ -7,6 +7,7 @@
 #include <linux/memblock.h>
 #include <linux/swiotlb.h>
 #include <linux/cc_platform.h>
+#include <linux/syscalls.h>
 
 #include <asm/rsi.h>
 
@@ -29,6 +30,15 @@ bool cc_platform_has(enum cc_attr attr)
 	}
 }
 EXPORT_SYMBOL_GPL(cc_platform_has);
+
+SYSCALL_DEFINE0(rmmstats)
+{
+	struct arm_smccc_res res;
+	pr_info("[Linux] Calling into RMM to get stats update\n");
+	rsi_rmm_stats(&res);
+	pr_info("[Linux] RMM perf: exits %lu - irq %lu - exit time %lu\n", res.a1, res.a2, res.a3);
+	return 0;
+}
 
 static bool rsi_version_matches(void)
 {

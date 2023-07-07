@@ -6,6 +6,7 @@
 #ifndef __ASM_KVM_RME_H
 #define __ASM_KVM_RME_H
 
+#include <linux/wait.h>
 #include <asm/rmi_smc.h>
 #include <uapi/linux/kvm.h>
 
@@ -28,6 +29,9 @@ struct realm {
 	unsigned long num_aux;
 	unsigned int vmid;
 	unsigned int ia_bits;
+
+	/* Backpointer to KVM struct, used to find RMM channels */
+	struct kvm *kvm;
 };
 
 struct rec {
@@ -37,6 +41,70 @@ struct rec {
 	struct rec_run *run;
 };
 
+extern wait_queue_head_t rmm_call_waitqueue;
+
+struct rmm_channel {
+	u64 command;
+	u64 x0;
+	u64 x1;
+	u64 x2;
+	u64 x3;
+	u64 x4;
+	u64 x5;
+	u64 x6;
+	u64 ipi;
+	u64 affinity;
+	u64 rmm_affinity;
+};
+
+/* An RMI call frame */
+struct rmm_rmi_frame {
+	u64 x0;
+	u64 x1;
+	u64 x2;
+	u64 x3;
+	u64 x4;
+	u64 x5;
+	u64 x6;
+};
+
+enum rmi_channel_cmd {
+	RMI_CMD_NOOP = 0x0,
+	RMI_CMD_PENDING = 0x1,
+	RMI_CMD_DONE = 0x2,
+	RMI_CMD_DONE_IPI = 0x4,
+	RMI_CMD_SCHEDULED = 0x8,
+	RMI_CMD_PING = 0x10,
+	RMI_CMD_CALL = 0x20,
+	RMI_CMD_HELLO = 0x40,
+};
+
+enum rmm_wait_strategy {
+	RMM_WAIT_STRAT_IPI,
+	RMM_WAIT_STRAT_SCHEDULE,
+	RMM_WAIT_STRAT_YIELD,
+	RMM_WAIT_STRAT_BUSY,
+};
+
+enum rmm_vcpu_priority {
+	RMM_PRIO_FIFO,
+	RMM_PRIO_NORMAL,
+};
+
+struct rmm_channel *kvm_rmm_get_free_core(void);
+void kvm_rmm_release_core(struct rmm_channel *channel);
+void kvm_rmm_set_core_dedicated(int core_id, struct rmm_channel *channel);
+void kvm_rmm_set_addr(unsigned long addr);
+void kvm_rmm_set_wait_strategy(enum rmm_wait_strategy strat);
+void kvm_rmm_set_priority(enum rmm_vcpu_priority prio);
+unsigned long kvm_rmm_get_addr(void);
+void rmm_channel_rmi_sync(struct rmm_channel *channel, struct rmm_rmi_frame *frame);
+void rmm_channel_rmi_async(struct rmm_channel *channel, struct wait_queue_head *queue, struct rmm_rmi_frame *frame);
+void rmm_channel_benchmark(void);
+void kvm_wakeup_thread_ref(struct kvm *kvm);
+void kvm_wakeup_thread_unref(struct kvm *kvm);
+void kvm_rmm_register_call(void);
+
 int kvm_init_rme(void);
 u32 kvm_realm_ipa_limit(void);
 
@@ -45,25 +113,31 @@ bool kvm_rme_supports_sve(void);
 int kvm_realm_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap);
 int kvm_init_realm_vm(struct kvm *kvm);
 void kvm_destroy_realm(struct kvm *kvm);
-void kvm_realm_destroy_rtts(struct realm *realm, u32 ia_bits, u32 start_level);
+void kvm_realm_destroy_rtts(struct realm *realm, u32 ia_bits, u32 start_level, struct rmm_channel *channel);
 int kvm_create_rec(struct kvm_vcpu *vcpu);
 void kvm_destroy_rec(struct kvm_vcpu *vcpu);
 
 int kvm_rec_enter(struct kvm_vcpu *vcpu);
 int handle_rme_exit(struct kvm_vcpu *vcpu, int rec_run_status);
 
-void kvm_realm_unmap_range(struct kvm *kvm, unsigned long ipa, u64 size);
+void kvm_realm_unmap_range(struct kvm *kvm,
+			unsigned long ipa,
+			u64 size,
+			struct rmm_channel *channel);
 int realm_map_protected(struct realm *realm,
 			unsigned long hva,
 			unsigned long base_ipa,
 			struct page *dst_page,
 			unsigned long map_size,
-			struct kvm_mmu_memory_cache *memcache);
+			struct kvm_mmu_memory_cache *memcache,
+			struct rmm_channel *channel);
 int realm_map_non_secure(struct realm *realm,
 			 unsigned long ipa,
 			 struct page *page,
 			 unsigned long map_size,
-			 struct kvm_mmu_memory_cache *memcache);
+			 struct kvm_mmu_memory_cache *memcache,
+			 bool is_device,
+			 struct rmm_channel *channel);
 int realm_set_ipa_state(struct kvm_vcpu *vcpu,
 			unsigned long addr, unsigned long end,
 			unsigned long ripas);

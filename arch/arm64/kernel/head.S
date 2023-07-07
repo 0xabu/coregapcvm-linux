@@ -826,3 +826,18 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)
 	br	x8
 SYM_FUNC_END(__primary_switch)
+
+#ifdef CONFIG_NORMAL_WORLD_RMM
+    /*
+	 * Jump into the RMM
+	 *
+	 * Arguments in x0 to x4 are forwarded to the RMM, while x5 must
+	 * containt the RMM entry point.
+	 */
+SYM_FUNC_START(__jump_to_rmm)
+	mov	x6, #0x0
+	msr	sctlr_el2, x6
+	isb
+	br	x5
+SYM_FUNC_END(__jump_to_rmm)
+#endif

@@ -348,6 +348,12 @@ config KERNEL_UNCOMPRESSED
 
 endchoice
 
+config NORMAL_WORLD_RMM
+	bool "Normal world RMM"
+	help
+	  Enables running the RMM in normal world. Used to benchmark RMM
+	  overhead despite the lack of available hardware.
+
 config DEFAULT_INIT
 	string "Default init path"
 	default ""

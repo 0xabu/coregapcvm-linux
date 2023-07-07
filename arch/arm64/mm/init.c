@@ -472,7 +472,7 @@ void __init bootmem_init(void)
  */
 void __init mem_init(void)
 {
-	if (is_realm_world()) {
+	if (true /* is_realm_world() */) { // Use I/O Tlb on all config for a fair comparison
 		swiotlb_init(true, SWIOTLB_VERBOSE | SWIOTLB_FORCE);
 		swiotlb_update_mem_attributes();
 	} else {

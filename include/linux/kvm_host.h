@@ -34,6 +34,7 @@
 #include <linux/instrumentation.h>
 #include <linux/interval_tree.h>
 #include <linux/rbtree.h>
+#include <linux/wait.h>
 #include <linux/xarray.h>
 #include <asm/signal.h>
 
@@ -42,6 +43,7 @@
 
 #include <linux/kvm_types.h>
 
+#include <asm/kvm_rme.h>
 #include <asm/kvm_host.h>
 #include <linux/kvm_dirty_ring.h>
 
@@ -390,6 +392,11 @@ struct kvm_vcpu {
 	 */
 	struct kvm_memory_slot *last_used_slot;
 	u64 last_used_slot_gen;
+
+	/* Custom extension, pinning a vCPU to a physical core */
+	struct rmm_channel *channel;
+	/* Wait queue for this vCPU to sleep on */
+	struct wait_queue_head *queue;
 };
 
 /*
@@ -699,6 +706,12 @@ struct kvm_memslots {
 	int node_idx;
 };
 
+struct kvm_vcpu_wakeup_list {
+	struct kvm_vcpu_wakeup_list *next;
+	struct rmm_channel *channel;
+	struct wait_queue_head queue;
+};
+
 struct kvm {
 #ifdef KVM_HAVE_MMU_RWLOCK
 	rwlock_t mmu_lock;
@@ -805,6 +818,15 @@ struct kvm {
 	struct notifier_block pm_notifier;
 #endif
 	char stats_id[KVM_STATS_NAME_SIZE];
+
+	/*
+	 * The RMM channel is used to initialize the VM, but is then transfered to the
+	 * first vCPU in order to prevent the VM from monopolizing and extra dedicated
+	 * core.
+	 */
+	struct rmm_channel *channel;
+	struct kvm_vcpu_wakeup_list *wakeup_list;
+	struct list_head wakeup_task_list;
 };
 
 #define kvm_err(fmt, ...) \
@@ -925,6 +947,36 @@ static inline struct kvm_vcpu *kvm_get_vcpu_by_id(struct kvm *kvm, int id)
 			return vcpu;
 	return NULL;
 }
+
+static inline struct rmm_channel *kvm_get_channel(struct kvm *kvm)
+{
+	struct kvm_vcpu *vcpu = NULL;
+	struct rmm_channel *free_channel = NULL;
+	unsigned long i;
+
+	if (kvm->channel != NULL) { // TODO: handle possible race condition
+		return kvm->channel;
+	}
+
+	kvm_for_each_vcpu(i, vcpu, kvm) {
+		// TODO: check for an availlable channel if possible?
+		// This should also be moved to a slow path.
+		if (vcpu->channel != NULL) {
+			free_channel = vcpu->channel;
+			if (smp_load_acquire(&vcpu->channel->command) == RMI_CMD_NOOP) {
+				return vcpu->channel;
+			}
+		}
+	}
+
+	if (free_channel == NULL) {
+		pr_info("[KVM] WARNING: 'kvm_get_channel' no channel available\n");
+	}
+
+	return free_channel;
+}
+
+
 
 void kvm_destroy_vcpus(struct kvm *kvm);
 

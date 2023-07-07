@@ -39,6 +39,7 @@
 #include <linux/rwsem.h>
 #include <linux/wait.h>
 #include <linux/topology.h>
+#include <linux/smp.h>
 
 #include <acpi/cppc_acpi.h>
 
@@ -1428,6 +1429,12 @@ int cppc_set_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
 	if (!cpc_desc) {
 		pr_debug("No CPC descriptor for CPU:%d\n", cpu);
 		return -ENODEV;
+	}
+	if (smp_is_hotplugged(cpu)) {
+		// Ignore, we dedicate this core to the RMM and do not want to
+		// scale frequency down.
+		pr_info("Ignore perf update request for hotplugged CPU %d\n", cpu);
+		return 0;
 	}
 
 	desired_reg = &cpc_desc->cpc_regs[DESIRED_PERF];

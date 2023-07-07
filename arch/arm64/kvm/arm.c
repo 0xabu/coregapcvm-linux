@@ -24,6 +24,17 @@
 #include <linux/psci.h>
 #include <trace/events/kvm.h>
 
+// ## DEBUG
+#include <linux/types.h>
+#include <linux/smp.h>
+#include <linux/cpu.h>
+#include <linux/kernel.h>
+#include <linux/printk.h>
+#include <asm/memory.h>
+#include <asm/barrier.h>
+#include <linux/irq.h>
+#include <asm/kvm_rme.h>
+
 #define CREATE_TRACE_POINTS
 #include "trace_arm.h"
 
@@ -104,8 +115,10 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
 		set_bit(KVM_ARCH_FLAG_SYSTEM_SUSPEND_ENABLED, &kvm->arch.flags);
 		break;
 	case KVM_CAP_ARM_RME:
+#ifndef CONFIG_NORMAL_WORLD_RMM
 		if (!static_branch_unlikely(&kvm_rme_is_available))
 			return -EINVAL;
+#endif
 		mutex_lock(&kvm->lock);
 		r = kvm_realm_enable_cap(kvm, cap);
 		mutex_unlock(&kvm->lock);
@@ -139,6 +152,12 @@ static void set_default_spectre(struct kvm *kvm)
 		kvm->arch.pfr0_csv3 = 1;
 }
 
+// ## DEBUG
+irqreturn_t rmm_sgi_handler(int a, void* b) {
+    printk(KERN_INFO "Handling RMM SGI\n");
+    return IRQ_HANDLED;
+}
+
 /**
  * kvm_arch_init_vm - initializes a VM data structure
  * @kvm:	pointer to the KVM struct
@@ -146,6 +165,7 @@ static void set_default_spectre(struct kvm *kvm)
 int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 {
 	int ret;
+	struct rmm_channel *channel;
 
 	if (type & ~(KVM_VM_TYPE_ARM_MASK | KVM_VM_TYPE_ARM_IPA_SIZE_MASK))
 		return -EINVAL;
@@ -155,6 +175,13 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 		break;
 	case KVM_VM_TYPE_ARM_REALM:
 		kvm->arch.is_realm = true;
+		kvm->arch.realm.kvm = kvm;
+		channel = kvm_rmm_get_free_core();
+		if (channel == NULL) {
+			pr_info("[KVM] No dedicated core left for VM\n");
+			return -EINVAL;
+		}
+		kvm->channel = channel;
 		break;
 	default:
 		return -EINVAL;
@@ -997,10 +1024,11 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		trace_kvm_entry(*vcpu_pc(vcpu));
 		guest_timing_enter_irqoff();
 
-		if (vcpu_is_rec(vcpu))
+		if (vcpu_is_rec(vcpu)) {
 			ret = kvm_rec_enter(vcpu);
-		else
+		} else {
 			ret = kvm_arm_vcpu_enter_exit(vcpu);
+		}
 
 		vcpu->mode = OUTSIDE_GUEST_MODE;
 		vcpu->stat.exits++;

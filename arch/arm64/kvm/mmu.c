@@ -228,7 +228,7 @@ static void invalidate_icache_guest_page(void *va, size_t size)
  * with things behind our backs.
  */
 static void __unmap_stage2_range(struct kvm_s2_mmu *mmu, phys_addr_t start, u64 size,
-				 bool may_block)
+				 bool may_block, struct rmm_channel *channel)
 {
 	struct kvm *kvm = kvm_s2_mmu_to_kvm(mmu);
 	phys_addr_t end = start + size;
@@ -237,26 +237,27 @@ static void __unmap_stage2_range(struct kvm_s2_mmu *mmu, phys_addr_t start, u64 
 	WARN_ON(size & ~PAGE_MASK);
 
 	if (kvm_is_realm(kvm))
-		kvm_realm_unmap_range(kvm, start, size);
+		kvm_realm_unmap_range(kvm, start, size, channel);
 	else
 		WARN_ON(stage2_apply_range(kvm, start, end,
 					   kvm_pgtable_stage2_unmap,
 					   may_block));
 }
 
-static void unmap_stage2_range(struct kvm_s2_mmu *mmu, phys_addr_t start, u64 size)
+static void unmap_stage2_range(struct kvm_s2_mmu *mmu, phys_addr_t start, u64 size, struct rmm_channel *channel)
 {
-	__unmap_stage2_range(mmu, start, size, true);
+	__unmap_stage2_range(mmu, start, size, true, channel);
 }
 
 static void stage2_flush_memslot(struct kvm *kvm,
-				 struct kvm_memory_slot *memslot)
+				 struct kvm_memory_slot *memslot,
+				 struct rmm_channel *channel)
 {
 	phys_addr_t addr = memslot->base_gfn << PAGE_SHIFT;
 	phys_addr_t end = addr + PAGE_SIZE * memslot->npages;
 
 	if (kvm_is_realm(kvm))
-		kvm_realm_unmap_range(kvm, addr, end - addr);
+		kvm_realm_unmap_range(kvm, addr, end - addr, channel);
 	else
 		stage2_apply_range_resched(kvm, addr, end,
 					   kvm_pgtable_stage2_flush);
@@ -269,7 +270,7 @@ static void stage2_flush_memslot(struct kvm *kvm,
  * Go through the stage 2 page tables and invalidate any cache lines
  * backing memory already mapped to the VM.
  */
-static void stage2_flush_vm(struct kvm *kvm)
+static void stage2_flush_vm(struct kvm *kvm, struct rmm_channel *channel)
 {
 	struct kvm_memslots *slots;
 	struct kvm_memory_slot *memslot;
@@ -280,7 +281,7 @@ static void stage2_flush_vm(struct kvm *kvm)
 
 	slots = kvm_memslots(kvm);
 	kvm_for_each_memslot(memslot, bkt, slots)
-		stage2_flush_memslot(kvm, memslot);
+		stage2_flush_memslot(kvm, memslot, channel);
 
 	write_unlock(&kvm->mmu_lock);
 	srcu_read_unlock(&kvm->srcu, idx);
@@ -773,7 +774,7 @@ out_free_pgtable:
 }
 
 static void stage2_unmap_memslot(struct kvm *kvm,
-				 struct kvm_memory_slot *memslot)
+				 struct kvm_memory_slot *memslot, struct rmm_channel *channel)
 {
 	hva_t hva = memslot->userspace_addr;
 	phys_addr_t addr = memslot->base_gfn << PAGE_SHIFT;
@@ -808,7 +809,7 @@ static void stage2_unmap_memslot(struct kvm *kvm,
 
 		if (!(vma->vm_flags & VM_PFNMAP)) {
 			gpa_t gpa = addr + (vm_start - memslot->userspace_addr);
-			unmap_stage2_range(&kvm->arch.mmu, gpa, vm_end - vm_start);
+			unmap_stage2_range(&kvm->arch.mmu, gpa, vm_end - vm_start, channel);
 		}
 		hva = vm_end;
 	} while (hva < reg_end);
@@ -837,7 +838,7 @@ void stage2_unmap_vm(struct kvm *kvm)
 
 	slots = kvm_memslots(kvm);
 	kvm_for_each_memslot(memslot, bkt, slots)
-		stage2_unmap_memslot(kvm, memslot);
+		stage2_unmap_memslot(kvm, memslot, NULL); // For realm we return before
 
 	write_unlock(&kvm->mmu_lock);
 	mmap_read_unlock(current->mm);
@@ -853,10 +854,11 @@ void kvm_free_stage2_pgd(struct kvm_s2_mmu *mmu)
 	pgt = mmu->pgt;
 	if (kvm_is_realm(kvm) &&
 	    kvm_realm_state(kvm) != REALM_STATE_DYING) {
-		unmap_stage2_range(mmu, 0, (~0ULL) & PAGE_MASK);
+		struct rmm_channel *channel = kvm_get_channel(kvm);
+		unmap_stage2_range(mmu, 0, (~0ULL) & PAGE_MASK, channel);
 		write_unlock(&kvm->mmu_lock);
 		kvm_realm_destroy_rtts(&kvm->arch.realm, pgt->ia_bits,
-				       pgt->start_level);
+				       pgt->start_level, channel);
 		return;
 	}
 	if (pgt) {
@@ -1207,19 +1209,21 @@ static bool kvm_vma_mte_allowed(struct vm_area_struct *vma)
 static int realm_map_ipa(struct kvm *kvm, phys_addr_t ipa, unsigned long hva,
 			 kvm_pfn_t pfn, unsigned long map_size,
 			 enum kvm_pgtable_prot prot,
-			 struct kvm_mmu_memory_cache *memcache)
+			 struct kvm_mmu_memory_cache *memcache,
+			 struct rmm_channel *channel)
 {
 	struct realm *realm = &kvm->arch.realm;
 	struct page *page = pfn_to_page(pfn);
+	bool is_device = (prot & KVM_PGTABLE_PROT_DEVICE) != 0;
 
 	if (WARN_ON(!(prot & KVM_PGTABLE_PROT_W)))
 		return -EFAULT;
 
 	if (!realm_is_addr_protected(realm, ipa))
 		return realm_map_non_secure(realm, ipa, page, map_size,
-					    memcache);
+					    memcache, is_device, channel);
 
-	return realm_map_protected(realm, hva, ipa, page, map_size, memcache);
+	return realm_map_protected(realm, hva, ipa, page, map_size, memcache, channel);
 }
 
 static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
@@ -1427,7 +1431,7 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 		ret = kvm_pgtable_stage2_relax_perms(pgt, fault_ipa, prot);
 	else if (kvm_is_realm(kvm))
 		ret = realm_map_ipa(kvm, fault_ipa, hva, pfn, vma_pagesize,
-				    prot, memcache);
+				    prot, memcache, vcpu->channel);
 	else
 		ret = kvm_pgtable_stage2_map(pgt, fault_ipa, vma_pagesize,
 					     __pfn_to_phys(pfn), prot,
@@ -1529,10 +1533,11 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 	/* Check the stage-2 fault is trans. fault or write fault */
 	if (fault_status != FSC_FAULT && fault_status != FSC_PERM &&
 	    fault_status != FSC_ACCESS) {
-		kvm_err("Unsupported FSC: EC=%#x xFSC=%#lx ESR_EL2=%#lx\n",
+		kvm_err("Unsupported FSC: EC=%#x xFSC=%#lx ESR_EL2=%#lx FAR=%#lx\n",
 			kvm_vcpu_trap_get_class(vcpu),
 			(unsigned long)kvm_vcpu_trap_get_fault(vcpu),
-			(unsigned long)kvm_vcpu_get_esr(vcpu));
+			(unsigned long)kvm_vcpu_get_esr(vcpu),
+			(unsigned long)kvm_vcpu_get_hfar(vcpu));
 		return -EFAULT;
 	}
 
@@ -1542,6 +1547,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 	memslot = gfn_to_memslot(vcpu->kvm, gfn);
 	hva = gfn_to_hva_memslot_prot(memslot, gfn, &writable);
 	write_fault = kvm_is_write_fault(vcpu);
+
 	if (kvm_is_error_hva(hva) || (write_fault && !writable)) {
 		/*
 		 * The guest has put either its instructions or its page-tables
@@ -1612,12 +1618,17 @@ out_unlock:
 
 bool kvm_unmap_gfn_range(struct kvm *kvm, struct kvm_gfn_range *range)
 {
+	struct rmm_channel *channel = NULL;
+
 	if (!kvm->arch.mmu.pgt)
 		return false;
 
+	if (kvm_is_realm(kvm))
+		channel = kvm_get_channel(kvm);
+
 	__unmap_stage2_range(&kvm->arch.mmu, range->start << PAGE_SHIFT,
 			     (range->end - range->start) << PAGE_SHIFT,
-			     range->may_block);
+			     range->may_block, channel);
 
 	return false;
 }
@@ -1913,9 +1924,13 @@ void kvm_arch_flush_shadow_memslot(struct kvm *kvm,
 {
 	gpa_t gpa = slot->base_gfn << PAGE_SHIFT;
 	phys_addr_t size = slot->npages << PAGE_SHIFT;
+	struct rmm_channel *channel = NULL;
+
+	if (kvm_is_realm(kvm))
+		channel = kvm_get_channel(kvm);
 
 	write_lock(&kvm->mmu_lock);
-	unmap_stage2_range(&kvm->arch.mmu, gpa, size);
+	unmap_stage2_range(&kvm->arch.mmu, gpa, size, channel);
 	write_unlock(&kvm->mmu_lock);
 }
 
@@ -1963,7 +1978,7 @@ void kvm_set_way_flush(struct kvm_vcpu *vcpu)
 	if (!(hcr & HCR_TVM)) {
 		trace_kvm_set_way_flush(*vcpu_pc(vcpu),
 					vcpu_has_cache_enabled(vcpu));
-		stage2_flush_vm(vcpu->kvm);
+		stage2_flush_vm(vcpu->kvm, vcpu->channel);
 		*vcpu_hcr(vcpu) = hcr | HCR_TVM;
 	}
 }
@@ -1978,7 +1993,7 @@ void kvm_toggle_cache(struct kvm_vcpu *vcpu, bool was_enabled)
 	 * Clean + invalidate does the trick always.
 	 */
 	if (now_enabled != was_enabled)
-		stage2_flush_vm(vcpu->kvm);
+		stage2_flush_vm(vcpu->kvm, vcpu->channel);
 
 	/* Caches are now on, stop trapping VM ops (until a S/W op) */
 	if (now_enabled)

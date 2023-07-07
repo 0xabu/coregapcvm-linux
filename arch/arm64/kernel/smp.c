@@ -33,6 +33,9 @@
 #include <linux/kernel_stat.h>
 #include <linux/kexec.h>
 #include <linux/kvm_host.h>
+#include <linux/wait.h>
+#include <asm/rmi_cmds.h>
+#include <asm/kvm_rme.h>
 
 #include <asm/alternative.h>
 #include <asm/atomic.h>
@@ -50,6 +53,9 @@
 #include <asm/tlbflush.h>
 #include <asm/ptrace.h>
 #include <asm/virt.h>
+#include <asm/memory.h>
+#include <asm/trans_pgd.h>
+#include <asm/kvm_rme.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/ipi.h>
@@ -74,6 +80,7 @@ enum ipi_msg_type {
 	IPI_TIMER,
 	IPI_IRQ_WORK,
 	IPI_WAKEUP,
+    IPI_RMM_CALL,
 	NR_IPI
 };
 
@@ -93,6 +100,15 @@ static inline int op_cpu_kill(unsigned int cpu)
 }
 #endif
 
+static bool rmm_hotpluged[NR_CPUS];
+
+void smp_set_hotplugged(int core_id) {
+	smp_store_release(&rmm_hotpluged[core_id], true);
+}
+
+bool smp_is_hotplugged(int core_id) {
+	return smp_load_acquire(&rmm_hotpluged[core_id]);
+}
 
 /*
  * Boot a secondary CPU, and assign it the specified idle task.
@@ -357,6 +373,235 @@ void __cpu_die(unsigned int cpu)
 		pr_warn("CPU%d may not have shut down cleanly: %d\n", cpu, err);
 }
 
+#ifdef CONFIG_NORMAL_WORLD_RMM
+
+struct rmm_dram_bank {
+	uintptr_t base;
+	u64 size;
+};
+
+struct rmm_dram_info {
+	u64 num_banks;
+	uintptr_t banks;
+	u64 checksum;
+};
+
+struct rmm_boot_manifest {
+	u32 version;
+	u32 padding;
+	uintptr_t plat_data;
+	struct rmm_dram_info plat_dram;
+};
+
+void __jump_to_rmm(unsigned long long x0,
+		unsigned long long x1,
+		unsigned long long x2,
+		unsigned long long x3,
+		unsigned long long x4,
+		unsigned long long rmm_addr);
+
+typedef void __jump_to_rmm_t(unsigned long long x0,
+		unsigned long long x1,
+		unsigned long long x2,
+		unsigned long long x3,
+		unsigned long long x4,
+		unsigned long long rmm_addr);
+
+/* Allocates pages for dedicate core page table */
+static void *dedicate_page_alloc(void *arg)
+{
+	struct page *page = alloc_page(GFP_KERNEL);
+	void *vaddr = NULL;
+
+	if (!page)
+		return NULL;
+
+	vaddr = page_address(page);
+	memset(vaddr, 0, PAGE_SIZE);
+
+	return vaddr;
+}
+
+static void init_rmm_manifest(struct page *manifest_page) {
+	struct page *dram_info_page = alloc_page(GFP_KERNEL);
+	struct rmm_dram_bank *banks = (struct rmm_dram_bank *)page_to_virt(dram_info_page);
+	struct rmm_boot_manifest *manifest = (struct rmm_boot_manifest *)page_to_virt(manifest_page);
+	pg_data_t *pgdat = NODE_DATA(0); // Any node will do
+	struct zone *zone;
+	struct zoneref *z;
+	struct zonelist *zonelist;
+	u64 min_start, min_size, bigger_than, num_banks, checksum = 0;
+	int bank_idx;
+
+	// Count the number of RAM banks
+	zonelist = pgdat->node_zonelists;
+	num_banks = 0;
+	for_each_zone_zonelist(zone, z, zonelist, MAX_NR_ZONES) {
+		num_banks++;
+	}
+
+	// Fill the manifest with the banks in ascending order
+	bigger_than = 0;
+	bank_idx = 0;
+	for (int i = 0; i < num_banks; i++) {
+		zonelist = pgdat->node_zonelists;
+		zone = NULL;
+		z = NULL;
+
+		min_start = 0xffffffffffffffff;
+		for_each_zone_zonelist(zone, z, zonelist, MAX_NR_ZONES) {
+			unsigned long start = zone->zone_start_pfn << PAGE_SHIFT;
+			unsigned long size = zone->spanned_pages << PAGE_SHIFT;
+
+			if ((start < min_start) && (start >= bigger_than)) {
+				min_start = start;
+				min_size = size;
+			}
+		}
+
+		if (bank_idx > 0 && (banks[bank_idx-1].base + banks[bank_idx-1].size) == min_start) {
+			// Extend bank
+			banks[bank_idx-1].size += min_size;
+			pr_info("[KVM] Merging zone: 0x%llx-0x%llx\n",
+					(u64)banks[bank_idx-1].base,
+					(u64)banks[bank_idx-1].base + banks[bank_idx-1].size);
+
+			// Update checksum
+			checksum += min_size;
+		} else {
+			pr_info("[KVM] Zone: 0x%llx-0x%llx\n", min_start, min_start + min_size);
+			banks[bank_idx].base = min_start;
+			banks[bank_idx].size = min_size;
+			checksum += min_start;
+			checksum += min_size;
+			bank_idx += 1;
+		}
+
+		bigger_than = min_start + 1;
+	}
+
+	checksum += bank_idx;
+	checksum += (u64)page_to_phys(dram_info_page);
+
+	manifest->version = 2; // v0.2
+	manifest->plat_dram.num_banks = bank_idx;
+	manifest->plat_dram.banks = (uintptr_t)page_to_phys(dram_info_page);
+	manifest->plat_dram.checksum = ~checksum + 1;
+}
+
+bool g_is_cold_rmm_boot = true;
+
+static void jump_to_normal_world_rmm(uintptr_t channel_paddr)
+{
+	static unsigned long long nr_cpus = 0;
+	static struct page *el3_buffer = NULL;
+
+	unsigned long long x0, x1, x2, x3;
+	unsigned long long icc_sre_el2, hcr_el2, sctlr_el2, tcr_el2;
+	unsigned long long rmm_addr;
+	unsigned long long ul1 = 1;
+	unsigned long t0sz;
+	int res;
+	void *idmap_page;
+	void *trampoline_addr;
+	unsigned long long trampoline_offset;
+	phys_addr_t ttbr0;
+
+	struct trans_pgd_info trans_info = {
+		.trans_alloc_page	= dedicate_page_alloc,
+		.trans_alloc_arg 	= NULL,
+	};
+
+	if (g_is_cold_rmm_boot) {
+		// For the first boot, perform some initialization
+		g_is_cold_rmm_boot = false;
+		nr_cpus = num_online_cpus() + 1; // Because this CPU is offline
+		el3_buffer = alloc_page(GFP_KERNEL);
+		init_rmm_manifest(el3_buffer);
+
+		// RMM Args
+		x0 = smp_processor_id(); // CPU ID
+		x1 = 0; // EL3-RMM interface version
+		x2 = nr_cpus; // Total number of cores
+		x3 = page_to_phys(el3_buffer); // Shared buffer between el3 and RMM
+	} else {
+		x0 = smp_processor_id(); // CPU ID
+		x1 = 0; // Res 0
+		x2 = 0; // Res 0
+		x3 = 0; // Res 0
+	}
+
+	// Find the virtual address of the page containing the trampoline
+	idmap_page = (void *)((unsigned long)__jump_to_rmm & (~(PAGE_SIZE-1)));
+	trampoline_offset = (unsigned long)__jump_to_rmm & (PAGE_SIZE-1);
+	trampoline_addr = (void *)(__pa_symbol(__idmap_text_start) + trampoline_offset);
+
+	rmm_addr = kvm_rmm_get_addr();
+
+	// Configure system registers
+	icc_sre_el2 = 0b1111;
+	hcr_el2 =  (ul1 << 37) | (ul1 << 34) | (ul1 << 27);
+	sctlr_el2 = (ul1 << 23) |(ul1 << 12) | (ul1 << 4) | (ul1 << 3) | (ul1 << 2);
+
+	pr_info("[KVM] hcr_el2:   0x%llx\n", hcr_el2);
+	pr_info("[KVM] sctlr_el2: 0x%llx\n", sctlr_el2);
+	pr_info("[KVM] trampoline at: 0x%llx\n", __pa_symbol(__idmap_text_start));
+
+	pr_info("[KVM] Jumping onto RMM on core %lld\n", x0);
+	pr_info("[KVM] RMM address: 0x%llx\n", rmm_addr);
+
+	res = trans_pgd_idmap_page(&trans_info, &ttbr0, &t0sz, idmap_page);
+	if (res) {
+		pr_info("[KVM] Identity mapped the trampoline page\n");
+	}
+	cpu_install_ttbr0(ttbr0, t0sz);
+
+	__asm volatile("mrs %0, tcr_el2" : "=r" (tcr_el2));
+	pr_info("[KVM] old tcr_el2: 0x%llx\n", tcr_el2);
+	tcr_el2 = tcr_el2 & (~(ul1 << 7)); // Enable translation using ttbr0
+	__asm volatile("msr tcr_el2, %0" :: "r" (tcr_el2));
+	__asm volatile("mrs %0, tcr_el2" : "=r" (tcr_el2));
+	pr_info("[KVM] new tcr_el2: 0x%llx\n", tcr_el2);
+
+	pr_info("[KVM] Jumping\n");
+
+	// Set system registers
+	__asm volatile("msr icc_sre_el2, %0" :: "r" (icc_sre_el2));
+	__asm volatile("msr hcr_el2, %0" :: "r" (hcr_el2));
+
+	// Jump into RMM
+	((__jump_to_rmm_t*) trampoline_addr)(x0, x1, x2, x3, channel_paddr, rmm_addr);
+}
+#endif /* CONFIG_NORMAL_WORLD_RMM */
+
+/* Custom hook before the CPU dies. */
+void cpu_die_hook(void)
+{
+	struct rmm_channel *channel;
+	unsigned long paddr;
+	unsigned core_id = smp_processor_id();
+
+	printk(KERN_INFO "|| Allocate RMM channel\n");
+	channel = (struct rmm_channel *)get_zeroed_page(GFP_KERNEL);
+	if (channel == NULL) {
+		printk(KERN_INFO "|| Failled to allocate channel\n");
+		return;
+	}
+
+	channel->command = RMI_CMD_HELLO;
+	kvm_rmm_set_core_dedicated(core_id, channel);
+	paddr = (unsigned long) virt_to_phys(channel);
+
+	printk(KERN_INFO "[KVM] Channel paddr: 0x%lx\n", paddr);
+	printk(KERN_INFO "[KVM] Calling into RMM\n");
+#ifdef CONFIG_NORMAL_WORLD_RMM
+	printk(KERN_INFO "[RMM] Normal world RMM\n");
+	jump_to_normal_world_rmm(paddr);
+#else
+	rmi_core_dedicate(paddr);
+#endif
+}
+
 /*
  * Called from the idle thread for the CPU which has been shutdown.
  *
@@ -372,6 +617,9 @@ void cpu_die(void)
 
 	/* Tell __cpu_die() that this CPU is now safe to dispose of */
 	(void)cpu_report_death();
+
+	/* Interpose before the CPU Actually dies */
+	cpu_die_hook();
 
 	/*
 	 * Actually shutdown the CPU. This must never fail. The specific hotplug
@@ -770,6 +1018,7 @@ static const char *ipi_types[NR_IPI] __tracepoint_string = {
 	[IPI_TIMER]		= "Timer broadcast interrupts",
 	[IPI_IRQ_WORK]		= "IRQ work interrupts",
 	[IPI_WAKEUP]		= "CPU wake-up interrupts",
+    [IPI_RMM_CALL]      = "RMM call",
 };
 
 static void smp_cross_call(const struct cpumask *target, unsigned int ipinr);
@@ -907,6 +1156,12 @@ static void do_handle_IPI(int ipinr)
 			  cpu);
 		break;
 #endif
+
+    case IPI_RMM_CALL:
+        /* printk(KERN_INFO "[IPI] RMM Call\n"); */
+		kvm_rmm_register_call();
+		wake_up_all(&rmm_call_waitqueue);
+        break;
 
 	default:
 		pr_crit("CPU%u: Unknown IPI message 0x%x\n", cpu, ipinr);
